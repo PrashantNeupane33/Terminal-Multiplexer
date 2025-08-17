@@ -304,6 +304,10 @@ int start_client(int argc, char *argv[]) {
     }
     
     if (msg.type == MSG_SUCCESS && (argv[1][0] == 'n' || argv[1][0] == 'a')) {
+        // Clear screen when attaching to session
+        printf("\033[2J\033[H");  // Clear screen and move cursor to top-left
+        fflush(stdout);
+        
         // Enter interactive mode for new/attach
         printf("Attached to session. Press Ctrl+D to detach.\n");
         fflush(stdout);
