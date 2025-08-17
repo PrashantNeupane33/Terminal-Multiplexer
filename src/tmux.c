@@ -56,6 +56,14 @@ session_t sessions[MAX_SESSIONS];
 int session_count = 0;
 int server_socket = -1;
 
+// Signal handling for clean exit
+void cleanup_and_exit(int sig) {
+    restore_terminal();
+    exit_alternate_screen();
+    restore_cursor_position();
+    exit(0);
+}
+
 // Function prototypes
 int start_server();
 int start_client(int argc, char *argv[]);
@@ -70,10 +78,15 @@ void remove_client_from_session(int session_id, int client_fd);
 int find_client_session(int client_fd);
 int setup_terminal();
 void restore_terminal();
+void enter_alternate_screen();
+void exit_alternate_screen();
+void save_cursor_position();
+void restore_cursor_position();
 
 // Terminal state
 struct termios orig_termios;
 int raw_mode = 0;
+int alternate_screen_active = 0;
 
 int main(int argc, char *argv[]) {
     if (argc == 1) {
@@ -331,9 +344,14 @@ int start_client(int argc, char *argv[]) {
     }
     
     if (msg.type == MSG_SUCCESS && (argv[1][0] == 'n' || argv[1][0] == 'a')) {
-        // Clear screen when attaching to session
-        printf("\033[2J\033[H");  // Clear screen and move cursor to top-left
-        fflush(stdout);
+        // Setup signal handlers for clean exit
+        signal(SIGINT, cleanup_and_exit);   // Ctrl+C
+        signal(SIGTERM, cleanup_and_exit);  // Terminate signal
+        signal(SIGHUP, cleanup_and_exit);   // Hangup signal
+        
+        // Save terminal state and enter alternate screen
+        save_cursor_position();
+        enter_alternate_screen();
         
         // Enter interactive mode for new/attach
         printf("Attached to session. Press Ctrl+D to detach.\n");
@@ -365,7 +383,8 @@ int start_client(int argc, char *argv[]) {
                         message_t detach_msg = {0};
                         detach_msg.type = MSG_DETACH_SESSION;
                         send(sock, &detach_msg, sizeof(detach_msg), 0);
-                        printf("\nDetached.\n");
+                        printf("\nDetaching...\n");
+                        fflush(stdout);
                         break;
                     }
                     
@@ -403,7 +422,10 @@ int start_client(int argc, char *argv[]) {
             }
         }
         
+        // Restore terminal state before exiting
         restore_terminal();
+        exit_alternate_screen();
+        restore_cursor_position();
     }
     
     close(sock);
@@ -691,4 +713,36 @@ void restore_terminal() {
         tcsetattr(STDIN_FILENO, TCSAFLUSH, &orig_termios);
         raw_mode = 0;
     }
+}
+
+void enter_alternate_screen() {
+    // Switch to alternate screen buffer
+    printf("\033[?1049h");  // Save screen and switch to alternate buffer
+    fflush(stdout);
+    alternate_screen_active = 1;
+    
+    // Clear the alternate screen
+    printf("\033[2J\033[H");  // Clear screen and move cursor to home
+    fflush(stdout);
+}
+
+void exit_alternate_screen() {
+    if (alternate_screen_active) {
+        // Switch back to main screen buffer
+        printf("\033[?1049l");  // Restore screen and switch back to main buffer
+        fflush(stdout);
+        alternate_screen_active = 0;
+    }
+}
+
+void save_cursor_position() {
+    // Save cursor position (this is automatically handled by alternate screen)
+    printf("\033[s");  // Save cursor position (backup method)
+    fflush(stdout);
+}
+
+void restore_cursor_position() {
+    // Restore cursor position (this is automatically handled by alternate screen)
+    printf("\033[u");  // Restore cursor position (backup method)
+    fflush(stdout);
 }
