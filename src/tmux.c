@@ -56,6 +56,9 @@ session_t sessions[MAX_SESSIONS];
 int session_count = 0;
 int server_socket = -1;
 
+// Global variable to track current session for WINCH handling
+int current_attached_session = -1;
+
 // Signal handling for clean exit
 void cleanup_and_exit(int sig) {
     restore_terminal();
@@ -82,6 +85,9 @@ void enter_alternate_screen();
 void exit_alternate_screen();
 void save_cursor_position();
 void restore_cursor_position();
+void handle_winch(int sig);
+void update_session_window_size(int session_id);
+int get_terminal_size(int *rows, int *cols);
 
 // Terminal state
 struct termios orig_termios;
@@ -344,14 +350,29 @@ int start_client(int argc, char *argv[]) {
     }
     
     if (msg.type == MSG_SUCCESS && (argv[1][0] == 'n' || argv[1][0] == 'a')) {
-        // Setup signal handlers for clean exit
+        // Setup signal handlers for clean exit and window resize
         signal(SIGINT, cleanup_and_exit);   // Ctrl+C
         signal(SIGTERM, cleanup_and_exit);  // Terminate signal
         signal(SIGHUP, cleanup_and_exit);   // Hangup signal
+        signal(SIGWINCH, handle_winch);     // Window resize signal
+        
+        // Store current session for WINCH handler
+        current_attached_session = (argv[1][0] == 'n') ? msg.session_id : 
+                                  (argc >= 3 ? atoi(argv[2]) : 0);
         
         // Save terminal state and enter alternate screen
         save_cursor_position();
         enter_alternate_screen();
+        
+        // Send initial window size to session
+        int rows, cols;
+        if (get_terminal_size(&rows, &cols) == 0) {
+            message_t resize_msg = {0};
+            resize_msg.type = MSG_RESIZE;
+            resize_msg.rows = rows;
+            resize_msg.cols = cols;
+            send(sock, &resize_msg, sizeof(resize_msg), 0);
+        }
         
         // Enter interactive mode for new/attach
         printf("Attached to session. Press Ctrl+D to detach.\n");
@@ -506,9 +527,18 @@ int create_session(const char *name) {
     sessions[session_count].client_count = 0;
     sessions[session_count].active = 1;
     
-    // Set default window size
-    sessions[session_count].ws.ws_row = 24;
-    sessions[session_count].ws.ws_col = 80;
+    // Set default window size from current terminal
+    int rows, cols;
+    if (get_terminal_size(&rows, &cols) == 0) {
+        sessions[session_count].ws.ws_row = rows;
+        sessions[session_count].ws.ws_col = cols;
+    } else {
+        sessions[session_count].ws.ws_row = 24;
+        sessions[session_count].ws.ws_col = 80;
+    }
+    
+    sessions[session_count].ws.ws_xpixel = 0;
+    sessions[session_count].ws.ws_ypixel = 0;
     ioctl(master_fd, TIOCSWINSZ, &sessions[session_count].ws);
     
     printf("Created session %d: %s (pid=%d, master_fd=%d)\n", 
@@ -563,6 +593,30 @@ void handle_client_message(int client_fd, message_t *msg) {
             break;
         }
         
+        case MSG_RESIZE: {
+            // Find which session this client belongs to and update window size
+            for (int i = 0; i < session_count; i++) {
+                for (int j = 0; j < sessions[i].client_count; j++) {
+                    if (sessions[i].client_fds[j] == client_fd && sessions[i].active) {
+                        sessions[i].ws.ws_row = msg->rows;
+                        sessions[i].ws.ws_col = msg->cols;
+                        sessions[i].ws.ws_xpixel = 0;
+                        sessions[i].ws.ws_ypixel = 0;
+                        
+                        if (ioctl(sessions[i].master_fd, TIOCSWINSZ, &sessions[i].ws) == -1) {
+                            perror("ioctl TIOCSWINSZ");
+                        } else {
+                            printf("Updated session %d window size to %dx%d\n", 
+                                   i, msg->cols, msg->rows);
+                        }
+                        return; // Don't send response for resize messages
+                    }
+                }
+            }
+            printf("Warning: Resize from unattached client %d\n", client_fd);
+            break;
+        }
+        
         case MSG_DATA: {
             // This should not happen here anymore, data is handled in main loop
             printf("Warning: MSG_DATA received in handle_client_message\n");
@@ -597,9 +651,7 @@ void handle_client_message(int client_fd, message_t *msg) {
                 }
             }
             send(client_fd, &response, sizeof(response), 0);
-            if (msg->type == MSG_LIST_SESSIONS) {
-                close(client_fd);  // Close connection after listing
-            }
+            close(client_fd);  // Close connection after listing
             break;
         }
         
@@ -699,6 +751,10 @@ int setup_terminal() {
     raw.c_cflag |= CS8;
     raw.c_oflag &= ~(OPOST);
     
+    // Set minimum characters and timeout for read
+    raw.c_cc[VMIN] = 1;   // Minimum characters to read
+    raw.c_cc[VTIME] = 0;  // Timeout in deciseconds
+    
     if (tcsetattr(STDIN_FILENO, TCSAFLUSH, &raw) == -1) {
         perror("tcsetattr");
         return -1;
@@ -721,8 +777,9 @@ void enter_alternate_screen() {
     fflush(stdout);
     alternate_screen_active = 1;
     
-    // Clear the alternate screen
+    // Clear the alternate screen and enable line wrapping
     printf("\033[2J\033[H");  // Clear screen and move cursor to home
+    printf("\033[?7h");       // Enable line wrapping
     fflush(stdout);
 }
 
@@ -745,4 +802,58 @@ void restore_cursor_position() {
     // Restore cursor position (this is automatically handled by alternate screen)
     printf("\033[u");  // Restore cursor position (backup method)
     fflush(stdout);
+}
+
+int get_terminal_size(int *rows, int *cols) {
+    struct winsize ws;
+    if (ioctl(STDOUT_FILENO, TIOCGWINSZ, &ws) == -1) {
+        return -1;
+    }
+    *rows = ws.ws_row;
+    *cols = ws.ws_col;
+    return 0;
+}
+
+void handle_winch(int sig) {
+    (void)sig; // Suppress unused parameter warning
+    
+    if (current_attached_session == -1) return;
+    
+    int rows, cols;
+    if (get_terminal_size(&rows, &cols) == 0) {
+        // Create a socket to send resize message to server
+        struct sockaddr_un addr;
+        int sock = socket(AF_UNIX, SOCK_STREAM, 0);
+        if (sock == -1) return;
+        
+        memset(&addr, 0, sizeof(addr));
+        addr.sun_family = AF_UNIX;
+        strncpy(addr.sun_path, SOCKET_PATH, sizeof(addr.sun_path) - 1);
+        
+        if (connect(sock, (struct sockaddr*)&addr, sizeof(addr)) == 0) {
+            message_t resize_msg = {0};
+            resize_msg.type = MSG_RESIZE;
+            resize_msg.session_id = current_attached_session;
+            resize_msg.rows = rows;
+            resize_msg.cols = cols;
+            
+            send(sock, &resize_msg, sizeof(resize_msg), 0);
+        }
+        close(sock);
+    }
+}
+
+void update_session_window_size(int session_id) {
+    if (session_id < 0 || session_id >= session_count || !sessions[session_id].active) {
+        return;
+    }
+    
+    int rows, cols;
+    if (get_terminal_size(&rows, &cols) == 0) {
+        sessions[session_id].ws.ws_row = rows;
+        sessions[session_id].ws.ws_col = cols;
+        sessions[session_id].ws.ws_xpixel = 0;
+        sessions[session_id].ws.ws_ypixel = 0;
+        ioctl(sessions[session_id].master_fd, TIOCSWINSZ, &sessions[session_id].ws);
+    }
 }
