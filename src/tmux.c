@@ -13,6 +13,7 @@
 
 #define MAX_SESSIONS 16
 #define MAX_SESSION_NAME 64
+#define MAX_CLIENTS_PER_SESSION 8
 #define SOCKET_PATH "/tmp/tmux_socket"
 #define BUFFER_SIZE 1024
 
@@ -44,7 +45,8 @@ typedef struct {
     char name[MAX_SESSION_NAME];
     pid_t shell_pid;
     int master_fd;
-    int client_fd;
+    int client_fds[MAX_CLIENTS_PER_SESSION];  // Multiple clients can attach
+    int client_count;
     int active;
     struct winsize ws;
 } session_t;
@@ -63,6 +65,9 @@ int detach_session(int session_id);
 void list_sessions(int client_fd);
 void handle_client_message(int client_fd, message_t *msg);
 void cleanup_session(int session_id);
+int add_client_to_session(int session_id, int client_fd);
+void remove_client_from_session(int session_id, int client_fd);
+int find_client_session(int client_fd);
 int setup_terminal();
 void restore_terminal();
 
@@ -124,7 +129,7 @@ int start_server() {
         FD_SET(server_socket, &read_fds);
         max_fd = server_socket;
         
-        // Add active session master fds
+        // Add active session master fds and client fds
         for (int i = 0; i < session_count; i++) {
             if (sessions[i].active && sessions[i].master_fd != -1) {
                 FD_SET(sessions[i].master_fd, &read_fds);
@@ -132,10 +137,14 @@ int start_server() {
                     max_fd = sessions[i].master_fd;
                 }
             }
-            if (sessions[i].client_fd != -1) {
-                FD_SET(sessions[i].client_fd, &read_fds);
-                if (sessions[i].client_fd > max_fd) {
-                    max_fd = sessions[i].client_fd;
+            
+            // Add all client fds for this session
+            for (int j = 0; j < sessions[i].client_count; j++) {
+                if (sessions[i].client_fds[j] != -1) {
+                    FD_SET(sessions[i].client_fds[j], &read_fds);
+                    if (sessions[i].client_fds[j] > max_fd) {
+                        max_fd = sessions[i].client_fds[j];
+                    }
                 }
             }
         }
@@ -164,7 +173,7 @@ int start_server() {
         
         // Handle session I/O and client messages
         for (int i = 0; i < session_count; i++) {
-            // Handle output from shell to client
+            // Handle output from shell to ALL attached clients
             if (sessions[i].active && sessions[i].master_fd != -1 && 
                 FD_ISSET(sessions[i].master_fd, &read_fds)) {
                 
@@ -172,19 +181,23 @@ int start_server() {
                 ssize_t bytes = read(sessions[i].master_fd, buffer, sizeof(buffer) - 1);
                 
                 if (bytes > 0) {
-                    if (sessions[i].client_fd != -1) {
-                        // Forward data to client
-                        message_t data_msg = {0};
-                        data_msg.type = MSG_DATA;
-                        data_msg.session_id = i;
-                        data_msg.data_len = bytes;
-                        memcpy(data_msg.data, buffer, bytes);
-                        
-                        if (send(sessions[i].client_fd, &data_msg, sizeof(data_msg), 0) == -1) {
-                            // Client disconnected
-                            printf("Client %d disconnected from session %d\n", sessions[i].client_fd, i);
-                            close(sessions[i].client_fd);
-                            sessions[i].client_fd = -1;
+                    // Broadcast output to ALL attached clients
+                    message_t data_msg = {0};
+                    data_msg.type = MSG_DATA;
+                    data_msg.session_id = i;
+                    data_msg.data_len = bytes;
+                    memcpy(data_msg.data, buffer, bytes);
+                    
+                    // Send to all clients attached to this session
+                    for (int j = 0; j < sessions[i].client_count; j++) {
+                        if (sessions[i].client_fds[j] != -1) {
+                            if (send(sessions[i].client_fds[j], &data_msg, sizeof(data_msg), 0) == -1) {
+                                // Client disconnected, remove it
+                                printf("Client %d disconnected from session %d\n", sessions[i].client_fds[j], i);
+                                close(sessions[i].client_fds[j]);
+                                remove_client_from_session(i, sessions[i].client_fds[j]);
+                                j--; // Adjust index since array shifted
+                            }
                         }
                     }
                 } else if (bytes == 0 || (bytes == -1 && errno != EAGAIN && errno != EWOULDBLOCK)) {
@@ -194,24 +207,38 @@ int start_server() {
                 }
             }
             
-            // Handle messages from attached client (for interactive sessions)
-            if (sessions[i].client_fd != -1 && FD_ISSET(sessions[i].client_fd, &read_fds)) {
-                message_t msg;
-                ssize_t bytes = recv(sessions[i].client_fd, &msg, sizeof(msg), 0);
-                if (bytes == sizeof(msg)) {
-                    if (msg.type == MSG_DATA) {
-                        // Forward input to shell
-                        if (write(sessions[i].master_fd, msg.data, msg.data_len) == -1) {
-                            perror("write to master_fd");
+            // Handle messages from ALL attached clients
+            for (int j = 0; j < sessions[i].client_count; j++) {
+                if (sessions[i].client_fds[j] != -1 && FD_ISSET(sessions[i].client_fds[j], &read_fds)) {
+                    message_t msg;
+                    ssize_t bytes = recv(sessions[i].client_fds[j], &msg, sizeof(msg), 0);
+                    if (bytes == sizeof(msg)) {
+                        if (msg.type == MSG_DATA) {
+                            // Forward input to shell (input from any client goes to shell)
+                            if (write(sessions[i].master_fd, msg.data, msg.data_len) == -1) {
+                                perror("write to master_fd");
+                            }
+                            
+                            // Optional: Echo input to OTHER clients so they see what was typed
+                            // This makes it behave more like a shared terminal
+                            message_t echo_msg = msg;
+                            for (int k = 0; k < sessions[i].client_count; k++) {
+                                if (k != j && sessions[i].client_fds[k] != -1) {
+                                    // Send input echo to other clients (optional)
+                                    // Uncomment the next line if you want to see each other's typing
+                                    // send(sessions[i].client_fds[k], &echo_msg, sizeof(echo_msg), 0);
+                                }
+                            }
+                        } else {
+                            handle_client_message(sessions[i].client_fds[j], &msg);
                         }
                     } else {
-                        handle_client_message(sessions[i].client_fd, &msg);
+                        // Client disconnected
+                        printf("Client %d disconnected from session %d\n", sessions[i].client_fds[j], i);
+                        close(sessions[i].client_fds[j]);
+                        remove_client_from_session(i, sessions[i].client_fds[j]);
+                        j--; // Adjust index since array shifted
                     }
-                } else {
-                    // Client disconnected
-                    printf("Client %d disconnected from session %d\n", sessions[i].client_fd, i);
-                    close(sessions[i].client_fd);
-                    sessions[i].client_fd = -1;
                 }
             }
         }
@@ -449,7 +476,12 @@ int create_session(const char *name) {
     strncpy(sessions[session_count].name, name, sizeof(sessions[session_count].name) - 1);
     sessions[session_count].shell_pid = pid;
     sessions[session_count].master_fd = master_fd;
-    sessions[session_count].client_fd = -1;
+    
+    // Initialize client array
+    for (int i = 0; i < MAX_CLIENTS_PER_SESSION; i++) {
+        sessions[session_count].client_fds[i] = -1;
+    }
+    sessions[session_count].client_count = 0;
     sessions[session_count].active = 1;
     
     // Set default window size
@@ -470,12 +502,16 @@ void handle_client_message(int client_fd, message_t *msg) {
         case MSG_CREATE_SESSION: {
             int session_id = create_session(msg->session_name);
             if (session_id != -1) {
-                sessions[session_id].client_fd = client_fd;
-                response.type = MSG_SUCCESS;
-                response.session_id = session_id;
-                snprintf(response.data, sizeof(response.data), "Created session %d: %s", 
-                        session_id, msg->session_name);
-                printf("Client %d attached to new session %d\n", client_fd, session_id);
+                if (add_client_to_session(session_id, client_fd) == 0) {
+                    response.type = MSG_SUCCESS;
+                    response.session_id = session_id;
+                    snprintf(response.data, sizeof(response.data), "Created session %d: %s", 
+                            session_id, msg->session_name);
+                    printf("Client %d attached to new session %d\n", client_fd, session_id);
+                } else {
+                    response.type = MSG_ERROR;
+                    strcpy(response.data, "Failed to attach to new session");
+                }
             } else {
                 response.type = MSG_ERROR;
                 strcpy(response.data, "Failed to create session");
@@ -486,16 +522,17 @@ void handle_client_message(int client_fd, message_t *msg) {
         
         case MSG_ATTACH_SESSION: {
             if (msg->session_id < session_count && sessions[msg->session_id].active) {
-                // Detach previous client if any
-                if (sessions[msg->session_id].client_fd != -1) {
-                    close(sessions[msg->session_id].client_fd);
+                if (add_client_to_session(msg->session_id, client_fd) == 0) {
+                    response.type = MSG_SUCCESS;
+                    response.session_id = msg->session_id;
+                    snprintf(response.data, sizeof(response.data), "Attached to session %d (%d clients)", 
+                             msg->session_id, sessions[msg->session_id].client_count);
+                    printf("Client %d attached to session %d (%d total clients)\n", 
+                           client_fd, msg->session_id, sessions[msg->session_id].client_count);
+                } else {
+                    response.type = MSG_ERROR;
+                    strcpy(response.data, "Session full or attach failed");
                 }
-                
-                sessions[msg->session_id].client_fd = client_fd;
-                response.type = MSG_SUCCESS;
-                response.session_id = msg->session_id;
-                snprintf(response.data, sizeof(response.data), "Attached to session %d", msg->session_id);
-                printf("Client %d attached to session %d\n", client_fd, msg->session_id);
             } else {
                 response.type = MSG_ERROR;
                 strcpy(response.data, "Session not found");
@@ -505,28 +542,17 @@ void handle_client_message(int client_fd, message_t *msg) {
         }
         
         case MSG_DATA: {
-            // Find which session this client belongs to and forward data to shell
-            for (int i = 0; i < session_count; i++) {
-                if (sessions[i].client_fd == client_fd && sessions[i].active) {
-                    ssize_t written = write(sessions[i].master_fd, msg->data, msg->data_len);
-                    if (written == -1) {
-                        perror("write to master_fd");
-                    }
-                    return; // Don't send response for data messages
-                }
-            }
-            printf("Warning: Data from unattached client %d\n", client_fd);
+            // This should not happen here anymore, data is handled in main loop
+            printf("Warning: MSG_DATA received in handle_client_message\n");
             break;
         }
         
         case MSG_DETACH_SESSION: {
-            for (int i = 0; i < session_count; i++) {
-                if (sessions[i].client_fd == client_fd) {
-                    printf("Client %d detached from session %d\n", client_fd, i);
-                    sessions[i].client_fd = -1;
-                    close(client_fd);
-                    break;
-                }
+            int session_id = find_client_session(client_fd);
+            if (session_id != -1) {
+                printf("Client %d detached from session %d\n", client_fd, session_id);
+                remove_client_from_session(session_id, client_fd);
+                close(client_fd);
             }
             return; // Don't send response
         }
@@ -541,9 +567,8 @@ void handle_client_message(int client_fd, message_t *msg) {
             
             for (int i = 0; i < session_count; i++) {
                 if (sessions[i].active) {
-                    int written = snprintf(ptr, remaining, "  %d: %s %s\n", 
-                                         i, sessions[i].name,
-                                         sessions[i].client_fd != -1 ? "(attached)" : "(detached)");
+                    int written = snprintf(ptr, remaining, "  %d: %s (%d clients)\n", 
+                                         i, sessions[i].name, sessions[i].client_count);
                     ptr += written;
                     remaining -= written;
                     if (remaining <= 0) break;
@@ -572,16 +597,71 @@ void cleanup_session(int session_id) {
         sessions[session_id].master_fd = -1;
     }
     
-    if (sessions[session_id].client_fd != -1) {
-        close(sessions[session_id].client_fd);
-        sessions[session_id].client_fd = -1;
+    // Close all client connections
+    for (int i = 0; i < sessions[session_id].client_count; i++) {
+        if (sessions[session_id].client_fds[i] != -1) {
+            close(sessions[session_id].client_fds[i]);
+            sessions[session_id].client_fds[i] = -1;
+        }
     }
+    sessions[session_id].client_count = 0;
     
     if (sessions[session_id].shell_pid != -1) {
         kill(sessions[session_id].shell_pid, SIGTERM);
         waitpid(sessions[session_id].shell_pid, NULL, 0);
         sessions[session_id].shell_pid = -1;
     }
+}
+
+int add_client_to_session(int session_id, int client_fd) {
+    if (session_id < 0 || session_id >= session_count || !sessions[session_id].active) {
+        return -1;
+    }
+    
+    if (sessions[session_id].client_count >= MAX_CLIENTS_PER_SESSION) {
+        return -1; // Session full
+    }
+    
+    // Find empty slot
+    for (int i = 0; i < MAX_CLIENTS_PER_SESSION; i++) {
+        if (sessions[session_id].client_fds[i] == -1) {
+            sessions[session_id].client_fds[i] = client_fd;
+            sessions[session_id].client_count++;
+            return 0;
+        }
+    }
+    
+    return -1; // No empty slot found
+}
+
+void remove_client_from_session(int session_id, int client_fd) {
+    if (session_id < 0 || session_id >= session_count) return;
+    
+    for (int i = 0; i < MAX_CLIENTS_PER_SESSION; i++) {
+        if (sessions[session_id].client_fds[i] == client_fd) {
+            sessions[session_id].client_fds[i] = -1;
+            sessions[session_id].client_count--;
+            
+            // Shift remaining clients down to fill gap
+            for (int j = i; j < MAX_CLIENTS_PER_SESSION - 1; j++) {
+                sessions[session_id].client_fds[j] = sessions[session_id].client_fds[j + 1];
+                if (sessions[session_id].client_fds[j] == -1) break;
+            }
+            sessions[session_id].client_fds[MAX_CLIENTS_PER_SESSION - 1] = -1;
+            break;
+        }
+    }
+}
+
+int find_client_session(int client_fd) {
+    for (int i = 0; i < session_count; i++) {
+        for (int j = 0; j < sessions[i].client_count; j++) {
+            if (sessions[i].client_fds[j] == client_fd) {
+                return i;
+            }
+        }
+    }
+    return -1; // Not found
 }
 
 int setup_terminal() {
