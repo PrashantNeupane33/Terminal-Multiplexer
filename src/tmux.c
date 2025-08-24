@@ -30,7 +30,8 @@ typedef enum {
   MSG_LIST_SESSIONS,
   MSG_DATA,
   MSG_RESIZE,
-  MSG_SCREEN_DUMP, // Request current screen content
+  MSG_SCREEN_DUMP,    // Request current screen content
+  MSG_SWITCH_SESSION, // New message type for session switching
   MSG_ERROR,
   MSG_SUCCESS
 } msg_type_t;
@@ -93,6 +94,10 @@ int session_count = 0;
 int server_socket = -1;
 int current_attached_session = -1;
 
+// Client-side session switching state
+int command_mode = 0;   // 0 = normal mode, 1 = waiting for command after Ctrl+B
+int client_socket = -1; // Global socket for session switching
+
 // Function prototypes
 int start_server();
 int start_client(int argc, char *argv[]);
@@ -124,6 +129,10 @@ void restore_cursor_position();
 void handle_winch(int sig);
 int get_terminal_size(int *rows, int *cols);
 void cleanup_and_exit();
+
+// Session switching functions
+void switch_to_session(int target_session_id);
+void show_session_status();
 
 // Terminal state
 struct termios orig_termios;
@@ -772,6 +781,42 @@ void handle_client_message(int client_fd, message_t *msg) {
     break;
   }
 
+  case MSG_SWITCH_SESSION: {
+    // Remove client from current session
+    int old_session = find_client_session(client_fd);
+    if (old_session != -1) {
+      remove_client_from_session(old_session, client_fd);
+    }
+
+    // Add client to new session
+    if (msg->session_id < session_count && sessions[msg->session_id].active) {
+      if (add_client_to_session(msg->session_id, client_fd) == 0) {
+        response.type = MSG_SUCCESS;
+        response.session_id = msg->session_id;
+        snprintf(response.data, sizeof(response.data),
+                 "Switched to session %d: %s", msg->session_id,
+                 sessions[msg->session_id].name);
+        printf("Client %d switched from session %d to session %d\n", client_fd,
+               old_session, msg->session_id);
+
+        // Send response first
+        send(client_fd, &response, sizeof(response), 0);
+
+        // Send current screen content of new session
+        send_screen_dump_to_client(msg->session_id, client_fd);
+        return;
+      } else {
+        response.type = MSG_ERROR;
+        strcpy(response.data, "Failed to switch to session");
+      }
+    } else {
+      response.type = MSG_ERROR;
+      strcpy(response.data, "Target session not found or inactive");
+    }
+    send(client_fd, &response, sizeof(response), 0);
+    break;
+  }
+
   case MSG_RESIZE: {
     for (int i = 0; i < session_count; i++) {
       for (int j = 0; j < sessions[i].client_count; j++) {
@@ -845,6 +890,46 @@ void handle_client_message(int client_fd, message_t *msg) {
   }
 }
 
+void switch_to_session(int target_session_id) {
+  // Client side doesn't have session info, so just send the request
+  // Server will validate and respond with success/error
+  message_t switch_msg = {0};
+  switch_msg.type = MSG_SWITCH_SESSION;
+  switch_msg.session_id = target_session_id;
+
+  if (send(client_socket, &switch_msg, sizeof(switch_msg), 0) == -1) {
+    perror("send switch session");
+    return;
+  }
+
+  // Don't update current_attached_session here - wait for server response
+}
+
+void show_session_status() {
+  printf("\033[2J\033[H"); // Clear screen and move to top
+  printf("\033[33m=== Session Status ===\033[0m\r\n");
+  printf("Current session: %d\r\n", current_attached_session);
+  printf("Available sessions:\r\n");
+
+  // We can't easily get the session list from client side without more complex
+  // communication For now, just show the basic info
+  printf("  Press Ctrl+B followed by:\r\n");
+  printf("    1 - Switch to session 0\r\n");
+  printf("    2 - Switch to session 1\r\n");
+  printf("    3 - Switch to session 2\r\n");
+  printf("    4 - Switch to session 3\r\n");
+  printf("    s - Show this status\r\n");
+  printf("    d - Detach from current session\r\n");
+  printf("\r\n\033[90m[Press any key to return to session]\033[0m");
+
+  // Wait for a key press
+  char c;
+  if (read(STDIN_FILENO, &c, 1) > 0) {
+    // Clear screen and return to session
+    printf("\033[2J\033[H");
+  }
+}
+
 int start_client(int argc, char *argv[]) {
   struct sockaddr_un addr;
   int sock;
@@ -857,6 +942,8 @@ int start_client(int argc, char *argv[]) {
     perror("socket");
     return 1;
   }
+
+  client_socket = sock; // Store for session switching
 
   memset(&addr, 0, sizeof(addr));
   addr.sun_family = AF_UNIX;
@@ -942,7 +1029,8 @@ int start_client(int argc, char *argv[]) {
       send(sock, &resize_msg, sizeof(resize_msg), 0);
     }
 
-    printf("Attached to session. Press Ctrl+D to detach.\n");
+    printf("Attached to session. Press Ctrl+B followed by number (1-4) to "
+           "switch sessions, 's' for status, or Ctrl+D to detach.\n");
     fflush(stdout);
 
     if (setup_terminal() != 0) {
@@ -967,6 +1055,76 @@ int start_client(int argc, char *argv[]) {
         ssize_t bytes =
             read(STDIN_FILENO, input_buffer, sizeof(input_buffer) - 1);
         if (bytes > 0) {
+          // Check for command mode (Ctrl+B)
+          if (!command_mode && bytes == 1 && input_buffer[0] == 2) { // Ctrl+B
+            command_mode = 1;
+            continue; // Don't send Ctrl+B to the session
+          }
+
+          if (command_mode) {
+            command_mode = 0; // Reset command mode
+
+            if (bytes == 1) {
+              switch (input_buffer[0]) {
+              case '1':
+                switch_to_session(0);
+                continue;
+              case '2':
+                switch_to_session(1);
+                continue;
+              case '3':
+                switch_to_session(2);
+                continue;
+              case '4':
+                switch_to_session(3);
+                continue;
+              case 's':
+              case 'S':
+                show_session_status();
+                continue;
+              case 'd':
+              case 'D':
+                // Detach from session
+                {
+                  message_t detach_msg = {0};
+                  detach_msg.type = MSG_DETACH_SESSION;
+                  send(sock, &detach_msg, sizeof(detach_msg), 0);
+                  printf("\nDetaching...\n");
+                  fflush(stdout);
+                  goto exit_loop;
+                }
+              default:
+                // Invalid command, send both Ctrl+B and the character
+                {
+                  message_t input_msg = {0};
+                  input_msg.type = MSG_DATA;
+                  input_msg.data_len = 1;
+                  input_msg.data[0] = 2; // Ctrl+B
+                  send(sock, &input_msg, sizeof(input_msg), 0);
+
+                  input_msg.data[0] = input_buffer[0];
+                  send(sock, &input_msg, sizeof(input_msg), 0);
+                }
+                break;
+              }
+            } else {
+              // Multiple characters after Ctrl+B, send Ctrl+B followed by the
+              // characters
+              message_t input_msg = {0};
+              input_msg.type = MSG_DATA;
+              input_msg.data_len = 1;
+              input_msg.data[0] = 2; // Ctrl+B
+              send(sock, &input_msg, sizeof(input_msg), 0);
+
+              // Then send the actual input
+              input_msg.data_len = bytes;
+              memcpy(input_msg.data, input_buffer, bytes);
+              send(sock, &input_msg, sizeof(input_msg), 0);
+            }
+            continue;
+          }
+
+          // Regular input handling
           if (bytes == 1 && input_buffer[0] == 4) { // Ctrl+D
             message_t detach_msg = {0};
             detach_msg.type = MSG_DETACH_SESSION;
@@ -1003,6 +1161,19 @@ int start_client(int argc, char *argv[]) {
             if (write(STDOUT_FILENO, recv_msg.data, recv_msg.data_len) == -1) {
               perror("write screen dump to stdout");
             }
+          } else if (recv_msg.type == MSG_SUCCESS) {
+            // Session switch confirmation or other success messages
+            if (strstr(recv_msg.data, "Switched to session")) {
+              // Extract session ID from the response and update current session
+              int new_session_id = recv_msg.session_id;
+              current_attached_session = new_session_id;
+              // Briefly show success message
+              printf("\033[32m[%s]\033[0m\r\n", recv_msg.data);
+            }
+            // The screen dump will follow automatically
+          } else if (recv_msg.type == MSG_ERROR) {
+            // Print error messages in red
+            printf("\033[31m[Error: %s]\033[0m\r\n", recv_msg.data);
           }
         } else {
           printf("\nServer disconnected.\n");
@@ -1011,6 +1182,7 @@ int start_client(int argc, char *argv[]) {
       }
     }
 
+  exit_loop:
     restore_terminal();
     exit_alternate_screen();
     restore_cursor_position();
