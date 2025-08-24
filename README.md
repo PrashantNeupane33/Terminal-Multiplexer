@@ -205,17 +205,14 @@ Each session maintains a comprehensive screen buffer:
 make clean
 
 # build
-make
+make build
 ```
 
 ### Installation
 
 ```bash
-# Make executable
-chmod +x tmux
-
-# Optional: Install system-wide
-sudo cp tmux /usr/local/bin/
+# Install system-wide
+sudo make install
 ```
 
 ## Technical Details
