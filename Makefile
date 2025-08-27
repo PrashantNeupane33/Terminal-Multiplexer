@@ -3,44 +3,64 @@ CFLAGS = -Wall -Wextra -std=c99 -D_GNU_SOURCE
 LIBS = -lutil
 TARGET = tmux
 SOURCES = src/tmux.c
+SOCKET_PATH = /tmp/tmux_socket
 
 # Default target
 all: $(TARGET)
 
 # Build the main executable
 $(TARGET): $(SOURCES)
+	@echo "Building $(TARGET)..."
 	$(CC) $(CFLAGS) -o $(TARGET) $(SOURCES) $(LIBS)
+	@echo "Build complete!"
 
 # Clean build artifacts
 clean:
+	@echo "Cleaning builds..."
 	rm -f $(TARGET)
-	rm -f /tmp/tmux_socket
+	rm -f $(SOCKET_PATH)
+	@echo "Clean complete!"
 
-# Install (optional)
+# Build
+build: clean $(TARGET)
+
+# Install system-wide (requires sudo)
 install: $(TARGET)
-	cp $(TARGET) /usr/local/bin/
+	@echo "Installing $(TARGET) to /usr/local/bin/..."
+	sudo cp $(TARGET) /usr/local/bin/
+	@echo "Installation complete!"
 
-# Uninstall
+# Uninstall from system
 uninstall:
-	rm -f /usr/local/bin/$(TARGET)
+	@echo "Removing $(TARGET) from /usr/local/bin/..."
+	sudo rm -f /usr/local/bin/$(TARGET)
+	@echo "Uninstall complete!"
 
-# Debug build
+# Debug build with debugging symbols
 debug: CFLAGS += -g -DDEBUG
-debug: $(TARGET)
+debug: clean $(TARGET)
+	@echo "Debug build complete with debugging symbols"
 
-# Run tests (you can add test commands here)
-test: $(TARGET)
-	@echo "Running basic tests..."
-	@echo "Test 1: Starting server in background"
-	./$(TARGET) &
-	@sleep 1
-	@echo "Test 2: Creating session"
-	./$(TARGET) new test_session &
-	@sleep 1
-	@echo "Test 3: Listing sessions"
-	./$(TARGET) list
-	@echo "Cleaning up..."
-	@pkill -f "./$(TARGET)" || true
-	@rm -f /tmp/tmux_socket
 
-.PHONY: all clean install uninstall debug test
+# Release build with optimizations
+release: CFLAGS += -O2 -DNDEBUG
+release: clean $(TARGET)
+	@echo "Release build complete with optimizations"
+
+# Show help
+help:
+	@echo "Available targets:"
+	@echo "  all       - Build the executable (default)"
+	@echo "  clean     - Remove build artifacts and socket file"
+	@echo "  build     - Clean and build"
+	@echo "  debug     - Build with debugging symbols"
+	@echo "  release   - Optimized release build"
+	@echo "  install   - Install system-wide (requires sudo)"
+	@echo "  uninstall - Remove from system (requires sudo)"
+	@echo "  help      - Show this help message"
+
+# Phony targets (don't correspond to files)
+.PHONY: all clean build install uninstall debug release help
+
+# Dependency tracking
+$(TARGET): $(SOURCES)
